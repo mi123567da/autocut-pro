@@ -34,6 +34,8 @@ dist/
 build/
 tmp/
 outputs/
+/输出/
+/素材/
 models/
 .DS_Store
 Thumbs.db

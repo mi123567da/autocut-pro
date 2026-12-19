@@ -29,11 +29,11 @@
         <select id="sampleSelect" title="选择本地测试样本">
           <option value="">正在加载本地样本...</option>
         </select>
-        <button id="loadSampleBtn" class="btn btn-primary">加载样本</button>
+        <button id="loadSampleBtn" class="btn btn-primary" disabled>加载样本</button>
       </div>
 
       <div class="tool-group">
-        <label class="file-label" for="fileInput">选择本地视频/音频</label>
+        <button type="button" class="file-label" aria-controls="fileInput">选择本地视频/音频</button>
         <input id="fileInput" type="file" accept="video/*,audio/*" />
         <button id="uploadBtn" class="btn btn-secondary">上传分析</button>
       </div>
@@ -43,9 +43,9 @@
           <option value="float16" selected>FP16 (CUDA)</option>
           <option value="int8_float16">INT8_FP16 (低显存)</option>
         </select>
-        <label class="inline-check" title="长视频启用 Batched 批量推理（零重复 VAD）">
+        <label class="inline-check" title="一次识别多个语音片段。内存或显存不足时可关闭。">
           <input type="checkbox" id="batchedCheck" checked />
-          <span>Batched</span>
+          <span>批量识别</span>
         </label>
       </div>
 
@@ -78,7 +78,7 @@
           <video id="videoPlayer" controls preload="metadata"></video>
           <div id="subtitleOverlay" class="subtitle-overlay hidden"></div>
           <div id="emptyOverlay" class="empty-overlay">
-            <p>请选择顶部测试样本或上传口播视频开始智能粗剪</p>
+            <p>点击上方「选择本地视频/音频」，选好文件后点击「上传分析」。</p>
           </div>
           <div id="loadingOverlay" class="loading-overlay hidden">
             <div class="spinner"></div>
@@ -140,7 +140,7 @@
             </label>
             <div class="slider-wrap">
               <span>阈值 <b id="silenceVal">0.8s</b></span>
-              <input type="range" id="silenceSlider" min="0.3" max="3.0" step="0.1" value="0.8" />
+              <input type="range" id="silenceSlider" aria-label="静音阈值（秒）" min="0.3" max="3.0" step="0.1" value="0.8" />
             </div>
           </div>
 
@@ -149,7 +149,7 @@
               <input type="checkbox" id="enableFillerCheck" checked />
               <span>剔除口癖/填充词（嗯/啊/那个/就是说…）</span>
             </label>
-            <input id="customFillersInput" class="custom-fillers-input" type="text" placeholder="自定义口癖词，如：然后,对吧,其实" />
+            <input id="customFillersInput" class="custom-fillers-input" type="text" aria-label="自定义口癖词" placeholder="自定义口癖词，如「然后、对吧」" />
           </div>
 
           <div class="rule-row">
@@ -159,7 +159,7 @@
             </label>
             <div class="slider-wrap">
               <span>相似度 <b id="repeatVal">65%</b></span>
-              <input type="range" id="repeatSlider" min="0.50" max="0.90" step="0.05" value="0.65" />
+              <input type="range" id="repeatSlider" aria-label="重录相似度" min="0.50" max="0.90" step="0.05" value="0.65" />
             </div>
           </div>
 
@@ -181,7 +181,7 @@
             <button class="filter-btn" data-filter="filler">口癖</button>
             <button class="filter-btn" data-filter="repeat">重录</button>
           </div>
-          <input id="searchInput" class="search-input" type="search" placeholder="搜索台词..." />
+          <input id="searchInput" class="search-input" type="search" aria-label="搜索台词" placeholder="搜索台词..." />
         </div>
 
         <div id="segmentList" class="segment-list">

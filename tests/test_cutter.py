@@ -6,10 +6,12 @@ from __future__ import annotations
 import os
 import subprocess
 from pathlib import Path
+from urllib.parse import quote
 
 from autocut_pro.engine.audio import probe_video
 from autocut_pro.engine.cutter import (
     _select_hw_bitrate,
+    export_autocut_md,
     export_cut_video,
     format_subtitle_text,
     merge_keep_intervals,
@@ -17,6 +19,15 @@ from autocut_pro.engine.cutter import (
     write_ass_subtitles,
 )
 from autocut_pro.models import ExportOptions, Segment
+
+
+def test_markdown_links_for_chinese_filenames(tmp_path: Path) -> None:
+    name = "中文 口播 #1"
+    md = export_autocut_md(f"{name}.mp4", f"{name}.srt", [], tmp_path / "清单.md")
+    text = md.read_text(encoding="utf-8")
+    assert f"[{name}.srt]({quote(name)}.srt)" in text
+    assert f'src="{quote(name)}.mp4"' in text
+    assert text.startswith("- [x] <-- Mark if you are done editing.")
 
 
 def test_probe_hardware_encoder_structure() -> None:

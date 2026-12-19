@@ -6,10 +6,13 @@ from __future__ import annotations
 import argparse
 import json
 import os
+import sys
 import time
 from pathlib import Path
+from typing import Any
 
 import autocut_pro  # noqa: F401 - 确保提前完成 CUDA DLL 引导
+from av.error import InvalidDataError
 from autocut_pro.engine.analyzer import analyze_segments
 from autocut_pro.engine.cutter import (
     export_autocut_md,
@@ -26,10 +29,22 @@ from autocut_pro.models import (
     ExportOptions,
     ProjectState,
     RoughCutConfig,
+    Segment,
     TranscribeConfig,
+    VideoInfo,
 )
 
 _MEDIA_EXTS = {".mp4", ".mkv", ".mov", ".avi", ".webm", ".wav", ".mp3", ".m4a"}
+
+
+def _transcribe_input(
+    input_path: Path, cfg: TranscribeConfig,
+) -> tuple[list[Segment], VideoInfo, list[float], dict[str, Any]]:
+    try:
+        return transcribe_video(input_path, cfg=cfg, min_silence_sec=0.25)
+    except InvalidDataError as exc:
+        # PyAV 有时只给出解码器函数名。批处理也需要指出当前失败的文件。
+        raise ValueError(f"无法读取「{input_path}」。请确认文件完整并能正常播放。") from exc
 
 
 def _cmd_transcribe(args: argparse.Namespace) -> int:
@@ -47,11 +62,7 @@ def _cmd_transcribe(args: argparse.Namespace) -> int:
     )
     r_cfg = RoughCutConfig(silence_threshold_sec=args.silence_threshold)
 
-    raw_segments, video_info, waveform_peaks, metrics = transcribe_video(
-        input_path,
-        cfg=t_cfg,
-        min_silence_sec=0.25,
-    )
+    raw_segments, video_info, waveform_peaks, metrics = _transcribe_input(input_path, t_cfg)
     analyzed, stats = analyze_segments(raw_segments, r_cfg, video_info.duration)
 
     state = ProjectState(
@@ -98,11 +109,7 @@ def _process_single_cut(
     r_cfg: RoughCutConfig,
     opts: ExportOptions,
 ) -> dict[str, object]:
-    raw_segments, video_info, waveform_peaks, metrics = transcribe_video(
-        input_path,
-        cfg=t_cfg,
-        min_silence_sec=0.25,
-    )
+    raw_segments, video_info, waveform_peaks, metrics = _transcribe_input(input_path, t_cfg)
     analyzed, stats = analyze_segments(raw_segments, r_cfg, video_info.duration)
     state = ProjectState(
         project_id=input_path.stem,
@@ -261,7 +268,18 @@ def _cmd_serve(args: argparse.Namespace) -> int:
     return 0
 
 
+def _add_device_options(parser: argparse.ArgumentParser) -> None:
+    parser.add_argument("--device", choices=["cuda", "cpu"], help="默认使用可用的 CUDA，否则使用 CPU")
+    parser.add_argument("--compute-type", help="默认精度为 CPU int8 或 CUDA float16")
+
+
 def main() -> int:
+    # Windows 管道可能默认使用 GBK。让重定向的 JSON 和帮助与项目文件一样使用 UTF-8。
+    if os.name == "nt" and not os.environ.get("PYTHONIOENCODING"):
+        for stream in (sys.stdout, sys.stderr):
+            if hasattr(stream, "reconfigure") and not stream.isatty():
+                stream.reconfigure(encoding="utf-8")
+
     parser = argparse.ArgumentParser(prog="autocut_pro", description="AutoCut Pro 智能粗剪命令行工具")
     sub = parser.add_subparsers(dest="command", required=True)
 
@@ -269,8 +287,7 @@ def main() -> int:
     p_tr.add_argument("input", help="输入视频或音频路径")
     p_tr.add_argument("--out-dir", default=None, help="输出目录")
     p_tr.add_argument("--model", default="small", help="Whisper 模型规格")
-    p_tr.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
-    p_tr.add_argument("--compute-type", default="float16", help="CTranslate2 精度类型")
+    _add_device_options(p_tr)
     p_tr.add_argument("--lang", default="zh")
     p_tr.add_argument("--batched", action="store_true")
     p_tr.add_argument("--batch-size", type=int, default=8)
@@ -281,8 +298,7 @@ def main() -> int:
     p_cut.add_argument("input", help="输入视频路径")
     p_cut.add_argument("-o", "--output", default=None, help="输出 MP4 路径")
     p_cut.add_argument("--model", default="small")
-    p_cut.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
-    p_cut.add_argument("--compute-type", default="float16")
+    _add_device_options(p_cut)
     p_cut.add_argument("--lang", default="zh")
     p_cut.add_argument("--batched", action="store_true")
     p_cut.add_argument("--silence-threshold", type=float, default=0.8)
@@ -305,8 +321,7 @@ def main() -> int:
     p_batch.add_argument("input_dir", help="输入媒体目录")
     p_batch.add_argument("--out-dir", default=None, help="输出目录")
     p_batch.add_argument("--model", default="small")
-    p_batch.add_argument("--device", default="cuda", choices=["cuda", "cpu"])
-    p_batch.add_argument("--compute-type", default="float16")
+    _add_device_options(p_batch)
     p_batch.add_argument("--lang", default="zh")
     p_batch.add_argument("--batched", action="store_true")
     p_batch.add_argument("--silence-threshold", type=float, default=0.8)
@@ -330,7 +345,19 @@ def main() -> int:
     p_srv.set_defaults(func=_cmd_serve)
 
     args = parser.parse_args()
-    return int(args.func(args))
+    if args.command in ("transcribe", "cut") and not Path(args.input).is_file():
+        parser.error(f"找不到输入文件「{args.input}」。请检查路径，含空格的路径请加双引号。")
+    if args.command != "serve":
+        if args.device is None:
+            import torch
+
+            args.device = "cuda" if torch.cuda.is_available() else "cpu"
+        if args.compute_type is None:
+            args.compute_type = "int8" if args.device == "cpu" else "float16"
+    try:
+        return int(args.func(args))
+    except (ValueError, FileNotFoundError) as exc:
+        parser.exit(1, f"处理失败。{exc}\n")
 
 
 if __name__ == "__main__":

@@ -12,7 +12,9 @@ import uuid
 import zipfile
 from pathlib import Path
 from typing import Any, Literal
+from urllib.parse import quote
 
+from av.error import InvalidDataError
 from fastapi import FastAPI, File, Form, HTTPException, Query, UploadFile
 from fastapi.responses import FileResponse
 from fastapi.staticfiles import StaticFiles
@@ -75,8 +77,21 @@ class SegmentBatchActionRequest(BaseModel):
 
 
 def _safe_filename(name: str) -> str:
-    cleaned = re.sub(r"[^\w.\-\u4e00-\u9fff]+", "_", Path(name).name)
+    cleaned = re.sub(r"[^\w. \-\u4e00-\u9fff]+", "_", Path(name).name).strip()
     return cleaned or "media.mp4"
+
+
+def _export_names(state: ProjectState) -> dict[str, str]:
+    """导出、单文件下载与 ZIP 共用同一组原始文件名，只在构建 URL 时编码。"""
+    stem = Path(state.video.filename).stem
+    return {
+        "mp4": f"{stem}_pro_cut.mp4",
+        "srt": f"{stem}_pro_cut.srt",
+        "ass": f"{stem}_pro_cut.ass",
+        "md": f"{stem}_autocut.md",
+        "edl": f"{stem}_edl.json",
+        "xml": f"{stem}_premiere.xml",
+    }
 
 
 def _project_dir(pid: str) -> Path:
@@ -206,9 +221,9 @@ async def load_project_media(
     """加载上传媒体或本地样本，执行单次解码、VAD、Faster-Whisper 转录与智能粗剪分析。"""
     pid = uuid.uuid4().hex[:12]
     pdir = _project_dir(pid)
-    pdir.mkdir(parents=True, exist_ok=True)
 
     if file is not None and file.filename:
+        pdir.mkdir(parents=True)
         target = pdir / _safe_filename(file.filename)
         content = await file.read()
         target.write_bytes(content)
@@ -240,11 +255,20 @@ async def load_project_media(
     )
     r_cfg = RoughCutConfig()
 
-    raw_segments, video_info, waveform_peaks, metrics = transcribe_video(
-        media_path,
-        cfg=t_cfg,
-        min_silence_sec=0.25,
-    )
+    try:
+        raw_segments, video_info, waveform_peaks, metrics = transcribe_video(
+            media_path,
+            cfg=t_cfg,
+            min_silence_sec=0.25,
+        )
+    except InvalidDataError as exc:
+        if media_path.parent == pdir:
+            media_path.unlink(missing_ok=True)
+            pdir.rmdir()
+        raise HTTPException(
+            status_code=400,
+            detail="无法读取媒体文件。请确认文件完整并能正常播放，再重新选择。",
+        ) from exc
     analyzed, stats = analyze_segments(raw_segments, r_cfg, video_info.duration)
 
     state = ProjectState(
@@ -382,28 +406,23 @@ def export_project(pid: str, options: ExportOptions | None = None) -> dict[str, 
     """一键导出粗剪成片 MP4 及 SRT / AutoCut MD / EDL JSON / Premiere XML。"""
     state = _load_project(pid)
     opts = options or ExportOptions()
-    exports_dir = _project_dir(pid) / "exports"
-    exports_dir.mkdir(parents=True, exist_ok=True)
-
-    stem = Path(state.video.filename).stem
-    mp4_name = f"{stem}_pro_cut.mp4"
-    srt_name = f"{stem}_pro_cut.srt"
-    ass_name = f"{stem}_pro_cut.ass"
-    md_name = f"{stem}_autocut.md"
-    edl_name = f"{stem}_edl.json"
-    xml_name = f"{stem}_premiere.xml"
-
-    cut_meta = export_cut_video(
-        video_path=state.video.path,
-        segments=state.segments,
-        output_mp4=exports_dir / mp4_name,
-        options=opts,
-    )
     intervals = merge_keep_intervals(
         segments=state.segments,
         total_duration=state.video.duration,
         pad_sec=opts.pad_sec,
         merge_gap_sec=opts.merge_gap_sec,
+    )
+    if not intervals:
+        raise HTTPException(status_code=400, detail="没有可导出的片段。请勾选要保留的片段后重试。")
+
+    exports_dir = _project_dir(pid) / "exports"
+    exports_dir.mkdir(parents=True, exist_ok=True)
+    names = _export_names(state)
+    cut_meta = export_cut_video(
+        video_path=state.video.path,
+        segments=state.segments,
+        output_mp4=exports_dir / names["mp4"],
+        options=opts,
     )
     remapped_subs = cut_meta.get("remapped_subtitles") or remap_subtitles_to_cut_timeline(
         state.segments,
@@ -412,22 +431,22 @@ def export_project(pid: str, options: ExportOptions | None = None) -> dict[str, 
 
     export_cut_srt(
         remapped_subs,
-        exports_dir / srt_name,
+        exports_dir / names["srt"],
         max_chars=opts.max_subtitle_chars,
         strip_trailing_punct=opts.strip_trailing_punct,
     )
     write_ass_subtitles(
         remapped_subs,
-        exports_dir / ass_name,
+        exports_dir / names["ass"],
         width=state.video.width,
         height=state.video.height,
         style=opts.subtitle_style,
         max_chars=opts.max_subtitle_chars,
         strip_trailing_punct=opts.strip_trailing_punct,
     )
-    export_autocut_md(state.video.filename, srt_name, state.segments, exports_dir / md_name)
-    export_edl_json(state, intervals, remapped_subs, exports_dir / edl_name)
-    export_fcpxml(state.video, intervals, exports_dir / xml_name)
+    export_autocut_md(state.video.filename, names["srt"], state.segments, exports_dir / names["md"])
+    export_edl_json(state, intervals, remapped_subs, exports_dir / names["edl"])
+    export_fcpxml(state.video, intervals, exports_dir / names["xml"])
 
     base_url = f"/api/projects/{state.project_id}/exports"
     export_summary = {
@@ -446,14 +465,7 @@ def export_project(pid: str, options: ExportOptions | None = None) -> dict[str, 
         "file_size_bytes": cut_meta["file_size_bytes"],
         "remapped_subtitles": remapped_subs,
         "zip_url": f"/api/projects/{state.project_id}/export.zip",
-        "files": {
-            "mp4": f"{base_url}/{mp4_name}",
-            "srt": f"{base_url}/{srt_name}",
-            "ass": f"{base_url}/{ass_name}",
-            "md": f"{base_url}/{md_name}",
-            "edl": f"{base_url}/{edl_name}",
-            "xml": f"{base_url}/{xml_name}",
-        },
+        "files": {kind: f"{base_url}/{quote(name)}" for kind, name in names.items()},
     }
     state.last_export = export_summary
     _save_project(state)
@@ -469,14 +481,7 @@ def download_export_bundle(pid: str) -> FileResponse:
         raise HTTPException(status_code=404, detail="尚未导出任何文件")
 
     stem = Path(state.video.filename).stem
-    candidates = [
-        exports_dir / f"{stem}_pro_cut.mp4",
-        exports_dir / f"{stem}_pro_cut.srt",
-        exports_dir / f"{stem}_pro_cut.ass",
-        exports_dir / f"{stem}_autocut.md",
-        exports_dir / f"{stem}_edl.json",
-        exports_dir / f"{stem}_premiere.xml",
-    ]
+    candidates = [exports_dir / name for name in _export_names(state).values()]
     existing = [fp for fp in candidates if fp.is_file()]
     if not existing:
         raise HTTPException(status_code=404, detail="导出文件目录为空")
@@ -493,9 +498,10 @@ def download_export_bundle(pid: str) -> FileResponse:
 @app.get("/api/projects/{pid}/exports/{filename}")
 def download_export(pid: str, filename: str) -> FileResponse:
     """下载或在线播放已导出的文件。"""
-    safe_name = _safe_filename(filename)
-    file_path = Path(os.path.abspath(_project_dir(pid) / "exports" / safe_name))
-    exports_root = Path(os.path.abspath(_project_dir(pid) / "exports"))
+    if filename not in _export_names(_load_project(pid)).values():
+        raise HTTPException(status_code=404, detail="导出文件不存在")
+    exports_root = (_project_dir(pid) / "exports").resolve()
+    file_path = (exports_root / filename).resolve()
     try:
         file_path.relative_to(exports_root)
     except ValueError as exc:
@@ -507,7 +513,7 @@ def download_export(pid: str, filename: str) -> FileResponse:
     return FileResponse(
         path=file_path,
         media_type=mime_type or "application/octet-stream",
-        filename=safe_name,
+        filename=filename,
     )
 
 

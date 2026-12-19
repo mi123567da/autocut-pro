@@ -13,6 +13,7 @@ from functools import lru_cache
 from pathlib import Path
 from tempfile import TemporaryDirectory
 from typing import Any
+from urllib.parse import quote
 from xml.sax.saxutils import escape as xml_escape
 
 import srt
@@ -579,16 +580,16 @@ def export_autocut_md(
     segments: list[Segment],
     out_path: Path | str,
 ) -> Path:
-    """导出兼容原版 AutoCut `-c` 的 Markdown 勾选文件（保留段已预勾选）。"""
+    """导出 AutoCut 格式的 Markdown 勾选文件（保留段已预勾选）。"""
     target = Path(os.path.abspath(out_path))
     target.parent.mkdir(parents=True, exist_ok=True)
     ext = Path(video_filename).suffix.lstrip(".") or "mp4"
     lines = [
         "- [x] <-- Mark if you are done editing.",
         "",
-        f'<video controls="true" allowfullscreen="true"> <source src="{video_filename}" type="video/{ext}"> </video>',
+        f'<video controls="true" allowfullscreen="true"> <source src="{quote(video_filename)}" type="video/{ext}"> </video>',
         "",
-        f"Texts generated from [{srt_filename}]({srt_filename}). Mark the sentences to keep for autocut.",
+        f"Texts generated from [{srt_filename}]({quote(srt_filename)}). Mark the sentences to keep for autocut.",
         "",
     ]
     sub_idx = 1

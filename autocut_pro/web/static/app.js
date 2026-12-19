@@ -87,6 +87,11 @@
     els.loadingOverlay.classList.toggle("hidden", !flag);
   }
 
+  function composing(ev) {
+    // 部分输入法确认候选词时只提供 229，不能把这次回车当作提交。
+    return ev.isComposing || ev.keyCode === 229;
+  }
+
   function snapshotSegments() {
     if (!state.project) return [];
     return state.project.segments.map((s) => ({
@@ -137,6 +142,10 @@
       ]);
       if (hRes.ok) {
         const h = await hRes.json();
+        if (!h.cuda_available) {
+          els.computeSelect.replaceChildren(new Option("INT8 (CPU)", "int8"));
+          els.computeSelect.disabled = true;
+        }
         state.bestHwEncoder = h.best_hw_encoder || "libx264";
         const encTag = h.hw_encoder_available
           ? `硬件编码 ${state.bestHwEncoder}`
@@ -152,6 +161,7 @@
         if (!s.samples || s.samples.length === 0) {
           els.sampleSelect.innerHTML = '<option value="">工作区暂无示例视频</option>';
         } else {
+          els.loadSampleBtn.disabled = false;
           s.samples.forEach((item) => {
             const opt = document.createElement("option");
             opt.value = item.path;
@@ -206,6 +216,7 @@
     els.exportBtn.disabled = false;
 
     els.videoPlayer.src = `/api/projects/${data.project_id}/media`;
+    els.videoPlayer.focus({ preventScroll: true });
     syncControlsFromConfig(data.config);
     renderAll();
     updateLiveSubtitleOverlay(0);
@@ -213,7 +224,7 @@
   }
 
   async function loadProject(formData) {
-    setLoading(true, "正在执行单次解码、Silero VAD 与 Faster-Whisper 转录...");
+    setLoading(true, "正在识别语音。首次使用可能需要下载模型，请稍候。");
     try {
       const res = await fetch("/api/projects/load", { method: "POST", body: formData });
       if (!res.ok) {
@@ -272,7 +283,7 @@
     els.kpiSaved.textContent = `精简 ${st.removed_duration.toFixed(1)}s（占比 ${(st.saved_ratio * 100).toFixed(1)}%）`;
 
     els.kpiSpeed.textContent = `${m.total_sec ?? "--"}s（转录 ${m.transcribe_sec ?? "--"}s）`;
-    els.kpiEngine.textContent = `VAD ${m.vad_segments_count ?? 0} 段 · ${m.compute_type || "float16"}${m.batched ? " · Batched" : ""}`;
+    els.kpiEngine.textContent = `语音 ${m.vad_segments_count ?? 0} 段 · ${m.compute_type || "float16"}${m.batched ? " · 批量识别" : ""}`;
 
     const totalCut = st.cut_silence_count + st.cut_filler_count + st.cut_repeat_count;
     els.kpiCutCounts.textContent = `${totalCut} 段 / 共 ${st.total_segments} 段`;
@@ -418,6 +429,7 @@
       cb.type = "checkbox";
       cb.checked = seg.keep;
       cb.title = "勾选保留此片段";
+      cb.setAttribute("aria-label", `保留第 ${seg.id} 段`);
       cb.addEventListener("click", (ev) => ev.stopPropagation());
       cb.addEventListener("change", () => patchSegments([{ id: seg.id, keep: cb.checked }]));
 
@@ -470,9 +482,10 @@
       input.className = "seg-text-input";
       input.value = seg.text;
       input.readOnly = seg.kind === "silence";
+      input.setAttribute("aria-label", `第 ${seg.id} 段${input.readOnly ? "静音" : "字幕"}`);
       input.addEventListener("click", (ev) => ev.stopPropagation());
       input.addEventListener("keydown", (ev) => {
-        if (ev.key === "Enter") {
+        if (ev.key === "Enter" && !composing(ev)) {
           ev.preventDefault();
           input.blur();
         }
@@ -648,7 +661,7 @@
   async function exportProject() {
     if (!state.project) return;
     els.exportBtn.disabled = true;
-    setLoading(true, "正在调用 FFmpeg filter_complex 渲染录音棚级粗剪成片与多格式工程...");
+    setLoading(true, "正在用 FFmpeg 导出成片、字幕和工程文件…");
     try {
       const payload = {
         use_nvenc: els.nvencCheck.checked,
@@ -784,9 +797,11 @@
     loadProject(fd);
   });
 
+  els.fileLabel.addEventListener("click", () => els.fileInput.click());
   els.fileInput.addEventListener("change", () => {
     const f = els.fileInput.files?.[0];
     els.fileLabel.textContent = f ? f.name : "选择本地视频/音频";
+    els.fileLabel.title = f ? `已选择「${f.name}」，点击重新选择` : "";
   });
 
   els.uploadBtn.addEventListener("click", () => {
@@ -810,7 +825,11 @@
     els.repeatVal.textContent = `${Math.round(Number(els.repeatSlider.value) * 100)}%`;
     scheduleReanalyze(true);
   });
-  els.customFillersInput.addEventListener("input", () => scheduleReanalyze(true));
+  els.customFillersInput.addEventListener("compositionstart", () => clearTimeout(state.reanalyzeTimer));
+  els.customFillersInput.addEventListener("compositionend", () => scheduleReanalyze(true));
+  els.customFillersInput.addEventListener("input", (ev) => {
+    if (!ev.isComposing) scheduleReanalyze(true);
+  });
   [els.enableSilenceCheck, els.enableFillerCheck, els.enableRepeatCheck].forEach((el) =>
     el.addEventListener("change", () => scheduleReanalyze(true))
   );
@@ -933,7 +952,7 @@
 
   // 键盘快捷键（输入框聚焦时自动跳过）
   document.addEventListener("keydown", (ev) => {
-    if (!state.project) return;
+    if (!state.project || composing(ev) || ev.defaultPrevented) return;
     const tag = (ev.target?.tagName || "").toUpperCase();
     if (tag === "INPUT" || tag === "TEXTAREA" || tag === "SELECT") return;
 
@@ -948,7 +967,9 @@
       redo();
       return;
     }
-    if (ev.code === "Space") {
+    if (ev.ctrlKey || ev.metaKey || ev.altKey) return;
+    // 有原生控件的播放器会在松开空格时切换播放，避免按下时再切换一次。
+    if (ev.code === "Space" && tag !== "BUTTON" && tag !== "VIDEO") {
       ev.preventDefault();
       if (els.videoPlayer.paused) els.videoPlayer.play().catch(() => {});
       else els.videoPlayer.pause();
@@ -973,7 +994,7 @@
     }
     if (ev.key.toLowerCase() === "x" && state.activeSegId !== null) {
       ev.preventDefault();
-      const targetSeg = state.project.segments.find((s) => s.id === state.activeSegId);
+      const targetSeg = list.find((s) => s.id === state.activeSegId);
       if (targetSeg) {
         patchSegments([{ id: targetSeg.id, keep: !targetSeg.keep }]);
       }
